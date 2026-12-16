@@ -1,0 +1,22 @@
+# Данные и промежуточные кэши
+data/
+
+# Резервные копии моделей и временные артефакты (основной models/ensemble_ranker.pkl оставляем)
+models/*_backup.pkl
+models/*.tmp
+
+# Системные и кэш-файлы Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Логи обучения CatBoost
+catboost_info/

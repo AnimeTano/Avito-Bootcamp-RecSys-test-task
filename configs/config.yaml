@@ -1,0 +1,44 @@
+# Конфиг проекта Avito_Bootcamp_RecSys
+# Пути заданы относительно корня проекта.
+
+paths:
+  raw_dir: data/raw
+  interim_dir: data/interim
+  outputs_dir: outputs
+  catalog: data/raw/catalog.parquet
+  history: data/raw/history.parquet
+  requests: data/raw/requests.parquet
+  requests_extra: data/raw/requests_extra.parquet
+
+SEED: 42
+
+# 1 час = 3600000000 микросекунд (записано целым числом, а не 3.6e9: PyYAML читает 3.6e9 как строку)
+time:
+  us_per_hour: 3600000000
+  target_window_hours: 24      # окно цели: первое сообщение в течение 24 ч после отсечки
+
+event_types:
+  view: 1
+  favorite: 2
+  first_text_message: 3        # сообщение продавцу — целевое действие
+
+output:
+  top_k: 10
+  candidates_k: 100            # для Recall@100 кандидатогенерации
+
+pipeline:
+  cutoff_hours: 0              # реальная отсечка: смещения событий <= 0
+  snapshot_lag_hours: 6        # глобальные статистики считаем по снимку на (отсечка - 6 ч): все anchor позже
+  window_days: 7               # окно популярности и персональных событий
+  chunk_users: 2500            # порция пользователей при сборке выдачи
+  popularity_top_n: 100        # топ популярных на сегмент и на сегмент x локацию
+  fill_n: 30                   # запасные объявления сегмента, если кандидатов не хватает
+  personal_max_events: 200     # событий на пару (пользователь, сегмент)
+  covisit:
+    days: 7
+    max_user_events: 100
+    max_anchor_events: 20
+    pair_window_h: 24
+    tau_h: 6.0
+    n_chunks: 16
+    top_n: 100
