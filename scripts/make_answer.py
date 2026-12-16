@@ -3,12 +3,14 @@
     python scripts/make_answer.py
 """
 import hashlib
+import json
 import os
 import random
 import sys
 import time
 
 import numpy as np
+import pandas as pd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -19,6 +21,37 @@ from src.pipeline import prepare_requests, build_context, run_pipeline, to_answe
 from src.ranker import build_ranker_context, load_ranker, predict_with_ranker
 
 H = 3_600_000_000
+
+
+def _cv_cache_path(cache_dir, S, p, req_extra, req_main):
+    """Формирует путь кэша co-visitation с учётом среза S, параметров и якорей."""
+    anchors = np.unique(
+        np.concatenate([
+            req_extra["anchor_item_id"].dropna().unique(),
+            req_main["anchor_item_id"].dropna().unique(),
+        ])
+    )
+    anchor_digest = hashlib.md5(np.asarray(anchors).tobytes()).hexdigest()[:12]
+    cov_cfg = json.dumps(p.get("covisit", {}), sort_keys=True)
+    cov_digest = hashlib.md5(f"{S}|{cov_cfg}|{anchor_digest}".encode("utf-8")).hexdigest()[:12]
+    return os.path.join(cache_dir, f"cv_cache_S{S}_{cov_digest}.parquet")
+
+
+def _load_or_build_cv(cache_path, history, catalog, cat_idx, req_extra, req_main, T, S, p, verbose=True):
+    """Загружает закэшированный cv_df либо строит его через build_ranker_context."""
+    if os.path.exists(cache_path):
+        print(f"Загружаем кэш co-visitation: {cache_path}", flush=True)
+        return pd.read_parquet(cache_path)
+
+    req_all = pd.concat([req_extra, req_main], ignore_index=True).drop_duplicates(subset=["req_id"])
+    tmp_ctx = build_ranker_context(history, catalog, cat_idx, req_all, T, S, p, cv_df=None, verbose=verbose)
+    cv_df = tmp_ctx["cv"]
+    try:
+        cv_df.to_parquet(cache_path, index=False)
+        print(f"Кэш co-visitation сохранён: {cache_path} ({len(cv_df):,} строк)", flush=True)
+    except Exception as exc:
+        print(f"Не удалось сохранить кэш co-visitation ({exc}), продолжаем без кэша", flush=True)
+    return cv_df
 
 
 def main():
@@ -46,12 +79,16 @@ def main():
     model_path = ensemble_path if os.path.exists(ensemble_path) else (lgb_path if os.path.exists(lgb_path) else None)
 
     out_dir = os.path.join(ROOT, cfg["paths"]["outputs_dir"])
+    cache_dir = os.path.join(out_dir, "cache")
     os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
 
     if model_path is not None:
         print(f"Используем модель ранкера: {model_path}", flush=True)
         bundle = load_ranker(model_path)
-        ctx = build_ranker_context(history, catalog, cat_idx, req_extra, T, S, p)
+        cache_path = _cv_cache_path(cache_dir, S, p, req_extra, req_main)
+        cv_df = _load_or_build_cv(cache_path, history, catalog, cat_idx, req_extra, req_main, T, S, p, verbose=True)
+        ctx = build_ranker_context(history, catalog, cat_idx, req_extra, T, S, p, cv_df=cv_df)
         recs_extra = predict_with_ranker(ctx, req_extra, bundle, k=cfg["output"]["top_k"], chunk_users=p["chunk_users"])
     else:
         print("Модель не найдена, используем бейзлайн-пайплайн", flush=True)

@@ -203,6 +203,12 @@ def build_chunk_features(ctx, s, md):
     ).drop(columns=["anchor_item_id", "anchor_id"])
 
     # 2b. Multi-anchor co-visitation
+    mcv_cols = [
+        "req_id", "item_id", "mcv_score_sum", "mcv_score_max",
+        "mcv_msg_sum", "mcv_msg_max", "mcv_msg_n_anchors",
+        "mcv_n_anchors", "mcv_rank"
+    ]
+    
     if len(pers):
         recent_u_items = pers[pers["pers_rank"] < 5][["req_id", "item_id", "pers_score"]].rename(
             columns={"item_id": "hist_item_id"}
@@ -236,16 +242,24 @@ def build_chunk_features(ctx, s, md):
                 mcv_msg_n_anchors=("hist_item_id", "nunique"),
             )
             mcv = mcv.merge(mcv_msg, on=["req_id", "item_id"], how="outer")
+            for col in ["mcv_score_sum", "mcv_score_max", "mcv_msg_sum", "mcv_msg_max", "mcv_msg_n_anchors", "mcv_n_anchors"]:
+                if col not in mcv.columns:
+                    mcv[col] = np.float32(0.0)
+                else:
+                    mcv[col] = mcv[col].fillna(0.0).astype("float32")
             mcv["mcv_rank"] = mcv["mcv_rank"].fillna(50).astype("int32")
             mcv = mcv[mcv["mcv_rank"] < 50]
         else:
             mcv["mcv_msg_sum"] = np.float32(0.0)
             mcv["mcv_msg_max"] = np.float32(0.0)
             mcv["mcv_msg_n_anchors"] = np.float32(0.0)
+
+        for col in mcv_cols:
+            if col not in mcv.columns:
+                mcv[col] = np.float32(0.0) if col != "mcv_rank" else np.int32(50)
+        mcv = mcv[mcv_cols]
     else:
-        mcv = pd.DataFrame(columns=["req_id", "item_id", "mcv_score_sum", "mcv_score_max",
-                                    "mcv_msg_sum", "mcv_msg_max", "mcv_msg_n_anchors",
-                                    "mcv_n_anchors", "mcv_rank"])
+        mcv = pd.DataFrame(columns=mcv_cols)
 
     # 3. Локальный топ, сегментный топ и запасные кандидаты
     loc = s[["req_id"] + LOC].merge(ctx["top_loc"], left_on=LOC, right_on=LOC_T, how="inner")[["req_id", "item_id", "rank"]]
@@ -260,8 +274,8 @@ def build_chunk_features(ctx, s, md):
     # 4. Объединение кандидатов с сохранением базового приоритета источника + фильтрация
     tagged = pd.concat([
         pers[["req_id", "item_id"]].assign(_prio=0),
-        cv[cv["cvm_rank"] < 10_000][["req_id", "item_id"]].assign(_prio=1),
-        cv[cv["cv_rank"] < 10_000][["req_id", "item_id"]].assign(_prio=2),
+        cv[cv["cvm_rank"] < 25][["req_id", "item_id"]].assign(_prio=1),
+        cv[cv["cv_rank"] < 25][["req_id", "item_id"]].assign(_prio=2),
         mcv[["req_id", "item_id"]].assign(_prio=3),
         cv2[["req_id", "item_id"]].assign(_prio=4),
         loc[["req_id", "item_id"]].assign(_prio=5),
@@ -512,14 +526,20 @@ def predict_with_ranker(ctx, req, ranker_bundle, k=10, chunk_users=2500, verbose
         pool["prob"] = _predict_probs(pool, ranker_bundle)
 
         is_pers = pool["in_pers"].values == 1
-        fav_boost = np.where(pool["has_fav"].values == 1, 0.15, 0.0)
+        fav_boost = np.where(pool["has_fav"].values == 1, 0.25, 0.0)
         rank_prior = 0.05 / np.log2(pool["pers_rank"].values + 2.0)
-        pers_bonus = np.where(
+        recency_boost = 0.08 * np.where(
             is_pers,
-            10.0 + rank_prior + fav_boost + 0.05 * pool["pers_recency_decay"].values,
+            np.exp(-np.clip(pool["pers_recency_h"].values, 0.0, 200.0) / 8.0),
             0.0,
         )
-        pool["final_score"] = pers_bonus.astype("float32") + pool["prob"].values
+        pers_bonus = np.where(
+            is_pers,
+            10.0 + rank_prior + fav_boost + recency_boost,
+            0.0,
+        )
+        loc_bonus = np.where(pool["same_loc"].values == 1, 0.02, 0.0)
+        pool["final_score"] = (pers_bonus + loc_bonus + pool["prob"].values).astype("float32")
 
         pool = pool.sort_values(["req_id", "final_score"], ascending=[True, False], kind="stable")
         pool["rank"] = pool.groupby("req_id").cumcount().astype("int32")
